@@ -1,0 +1,422 @@
+This patch changes github.com/bevelgacom/wap-over-sms (commit aec01cc), which is
+licensed under the GNU General Public License, version 3. The patch is offered
+under the same licence. build-wap-over-sms.sh applies it before building.
+
+What it does: the relay also accepts the 8-bit application port element (04) in
+a request, with 240-243 standing for the gateway's ports 9200-9203, and answers
+such a request with the 8-bit element in parts of 130 bytes. Requests with the
+16-bit element (05) are answered exactly as before. It also releases a lock that
+was left held when the relay could not open its socket.
+
+diff --git a/pkg/wdp/sms.go b/pkg/wdp/sms.go
+index 44ee283..7048248 100644
+--- a/pkg/wdp/sms.go
++++ b/pkg/wdp/sms.go
+@@ -29,6 +29,14 @@ type WDPGateway struct {
+ 	smsBox *kannel.SMSBox
+ }
+ 
++// UDH is the port addressing found in a message's user data header.
++// The names are upstream's and are the wrong way round for a message from
++// the phone: Source is the first port in the element (the gateway's,
++// 9200) and Dest the second (the phone's own).
++//
++// With the 8-bit element (04) the ports on the air are one byte each.
++// Source is then already turned back into the gateway's real port
++// (240..243 stand for 9200..9203) and Dest is the phone's stand-in, 0..255.
+ type UDH struct {
+ 	HeaderLen byte
+ 	Ei        byte
+@@ -37,6 +45,29 @@ type UDH struct {
+ 	Dest      uint16
+ }
+ 
++const (
++	ieConcat8  = 0x00 // joined message, 8-bit reference
++	iePorts8   = 0x04 // application ports, 8-bit
++	iePorts16  = 0x05 // application ports, 16-bit
++	wapPortsHi = 0x23 // 9200..9203 are 0x23F0..0x23F3
++
++	// Where the relay listens for wapbox's answer to a phone that used
++	// the 8-bit element: this plus the phone's stand-in port.
++	localBase8 = 0xC300
++)
++
++// eightBit reports whether the phone used the 8-bit port element, so
++// that the reply must use it too.
++func (u UDH) eightBit() bool { return u.Ei == iePorts8 }
++
++// localPort is the UDP port the relay uses on the phone's behalf.
++func (u UDH) localPort() int {
++	if u.eightBit() {
++		return localBase8 + int(u.Dest)
++	}
++	return int(u.Dest)
++}
++
+ func NewWDPGateway(wapBoxHost string, smsbox *kannel.SMSBox) *WDPGateway {
+ 	return &WDPGateway{
+ 		WapBoxHost: wapBoxHost,
+@@ -45,21 +76,50 @@ func NewWDPGateway(wapBoxHost string, smsbox *kannel.SMSBox) *WDPGateway {
+ 	}
+ }
+ 
++// parseUDH finds the port element in a user data header, stepping over
++// any other element (Kannel may leave a joining element in place, and the
++// phone writes the ports first, the gateway the joining element first).
+ func (w *WDPGateway) parseUDH(udh []byte) (UDH, error) {
+-	if len(udh) < 7 {
++	if len(udh) < 1 || int(udh[0]) > len(udh)-1 {
+ 		log.Println(hex.EncodeToString(udh))
+ 		log.Println(len(udh))
+ 
+ 		return UDH{}, errors.New("invalid udh")
+ 	}
+ 
+-	return UDH{
+-		HeaderLen: udh[0],
+-		Ei:        udh[1],
+-		EiLength:  udh[2],
+-		Source:    binary.BigEndian.Uint16([]byte{udh[3], udh[4]}),
+-		Dest:      binary.BigEndian.Uint16([]byte{udh[5], udh[6]}),
+-	}, nil
++	end := 1 + int(udh[0])
++	for i := 1; i+2 <= end; {
++		id, n := udh[i], int(udh[i+1])
++		data := udh[i+2:]
++		if i+2+n > end {
++			break
++		}
++		switch {
++		case id == iePorts16 && n == 4:
++			return UDH{
++				HeaderLen: udh[0],
++				Ei:        id,
++				EiLength:  byte(n),
++				Source:    binary.BigEndian.Uint16(data[0:2]),
++				Dest:      binary.BigEndian.Uint16(data[2:4]),
++			}, nil
++		case id == iePorts8 && n == 2:
++			if data[0] < 0xF0 || data[0] > 0xF3 {
++				return UDH{}, fmt.Errorf("8-bit port %d is not a WAP gateway port (240-243)", data[0])
++			}
++			return UDH{
++				HeaderLen: udh[0],
++				Ei:        id,
++				EiLength:  byte(n),
++				Source:    uint16(wapPortsHi)<<8 | uint16(data[0]),
++				Dest:      uint16(data[1]),
++			}, nil
++		}
++		i += 2 + n
++	}
++
++	log.Println(hex.EncodeToString(udh))
++	return UDH{}, errors.New("invalid udh")
+ }
+ 
+ func (w *WDPGateway) HandleIncomingSMS(from string, udh []byte, body []byte) error {
+@@ -71,6 +131,7 @@ func (w *WDPGateway) HandleIncomingSMS(from string, udh []byte, body []byte) err
+ 	udpMutex.Lock()
+ 	conn, err := w.spawnWDPConnection(udhData, from, 60*time.Second)
+ 	if err != nil {
++		udpMutex.Unlock() // nothing was started that would release it
+ 		return err
+ 	}
+ 
+@@ -110,7 +171,7 @@ func (w *WDPGateway) spawnWDPConnection(udhData UDH, phoneNumber string, ttl tim
+ 	})
+ 	if err != nil {
+ 		// If we can't dial, we use SO_REUSEPORT to listen on the same port
+-		lp, err := lc.ListenPacket(context.Background(), "udp", fmt.Sprintf("0.0.0.0:%d", udhData.Dest))
++		lp, err := lc.ListenPacket(context.Background(), "udp", fmt.Sprintf("0.0.0.0:%d", udhData.localPort()))
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -139,7 +200,12 @@ func (w *WDPGateway) listenAndRelay(ctx context.Context, conn *net.UDPConn, udhD
+ 			}
+ 
+ 			data := buf[:n]
+-			sms := w.generateUDHWapOverSMS(udhData.Source, udhData.Dest, data)
++			var sms string
++			if udhData.eightBit() {
++				sms = w.generateUDHWapOverSMS8(byte(udhData.Source), byte(udhData.Dest), data)
++			} else {
++				sms = w.generateUDHWapOverSMS(udhData.Source, udhData.Dest, data)
++			}
+ 			log.Printf("Sending %d bytes to %s\n", len(data), phoneNumber)
+ 
+ 			c := 0
+@@ -206,3 +272,56 @@ func (w *WDPGateway) generateUDHWapOverSMS(sourcePort, destinationPort uint16, d
+ 
+ 	return sms
+ }
++
++// The 8-bit element leaves 135 bytes in a single message and 130 in each
++// part of a joined one (140 less a header of 5 or 10 bytes).
++const (
++	maxBytesSingle8 = 135
++	maxBytesPart8   = 130
++)
++
++// concatRef8 numbers joined replies, so that the parts of one reply are
++// never mixed with those of the one before.
++var concatRef8 byte
++
++// generateUDHWapOverSMS8 is generateUDHWapOverSMS for a phone that uses
++// the 8-bit port element: gatewayPort is the low byte of the gateway's
++// port (240..243), phonePort the phone's stand-in. The ports come first
++// and the joining element second, as the phone itself writes them.
++func (w *WDPGateway) generateUDHWapOverSMS8(gatewayPort, phonePort byte, data []byte) string {
++	if len(data) <= maxBytesSingle8 {
++		header := []byte{
++			0x04,        // UDH length
++			iePorts8,    // Application Port Addressing, 8 bit address
++			0x02,        // content length
++			phonePort,   // Destination port: the phone's
++			gatewayPort, // Source port: the gateway's
++		}
++		return hex.EncodeToString(append(header, data...))
++	}
++
++	var sms string
++	totalSMS := (len(data) + maxBytesPart8 - 1) / maxBytesPart8
++	concatRef8++
++	for currentSMS := 1; currentSMS <= totalSMS; currentSMS++ {
++		header := []byte{
++			0x09,        // UDH length
++			iePorts8,    // Application Port Addressing, 8 bit address
++			0x02,        // content length
++			phonePort,   // Destination port: the phone's
++			gatewayPort, // Source port: the gateway's
++			ieConcat8,   // Concatenated short message, 8 bit reference number
++			0x03,        // content length
++			concatRef8,  // reference, the same in every part
++			byte(totalSMS),
++			byte(currentSMS),
++		}
++		start := (currentSMS - 1) * maxBytesPart8
++		end := start + maxBytesPart8
++		if end > len(data) {
++			end = len(data)
++		}
++		sms += hex.EncodeToString(append(header, data[start:end]...)) + "\n"
++	}
++	return sms
++}
+diff --git a/pkg/wdp/sms8_test.go b/pkg/wdp/sms8_test.go
+new file mode 100644
+index 0000000..42888e6
+--- /dev/null
++++ b/pkg/wdp/sms8_test.go
+@@ -0,0 +1,210 @@
++package wdp
++
++import (
++	"bytes"
++	"encoding/hex"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/bevelgacom/wap-over-sms/pkg/kannel"
++)
++
++func TestParseUDH8(t *testing.T) {
++	w := &WDPGateway{}
++	cases := []struct {
++		name         string
++		udh          string
++		ei           byte
++		source, dest uint16
++		bad          bool
++	}{
++		{"8-bit, single", "040402f0f4", 0x04, 9200, 0xF4, false},
++		{"8-bit, port 9201", "040402f1f5", 0x04, 9201, 0xF5, false},
++		{"8-bit, ports then joining", "090402f0f400030a0201", 0x04, 9200, 0xF4, false},
++		{"8-bit, joining then ports", "0900030a02010402f0f4", 0x04, 9200, 0xF4, false},
++		{"16-bit, single (as the phone sends today)", "06050423f0c34e", 0x05, 9200, 49998, false},
++		{"16-bit, ports then joining", "0b050423f0c34e00030a0201", 0x05, 9200, 49998, false},
++		{"16-bit, joining then ports", "0b00030a0201050423f0c34e", 0x05, 9200, 49998, false},
++		{"8-bit to a port that is not WAP", "0404024ef4", 0, 0, 0, true},
++		{"no port element", "0500030a0201", 0, 0, 0, true},
++		{"length runs past the end", "0604", 0, 0, 0, true},
++		{"empty", "", 0, 0, 0, true},
++	}
++	for _, c := range cases {
++		raw, _ := hex.DecodeString(c.udh)
++		got, err := w.parseUDH(raw)
++		if c.bad {
++			if err == nil {
++				t.Errorf("%s: accepted, want an error", c.name)
++			}
++			continue
++		}
++		if err != nil {
++			t.Errorf("%s: %v", c.name, err)
++			continue
++		}
++		if got.Ei != c.ei || got.Source != c.source || got.Dest != c.dest {
++			t.Errorf("%s: got element %02x ports %d/%d, want %02x %d/%d",
++				c.name, got.Ei, got.Source, got.Dest, c.ei, c.source, c.dest)
++		}
++	}
++}
++
++func TestGenerate8(t *testing.T) {
++	w := &WDPGateway{}
++	fill := func(n int) []byte { return bytes.Repeat([]byte{0xAB}, n) }
++
++	// Up to 135 bytes: one message, header 04 04 02 <phone> <gateway>.
++	for _, n := range []int{1, 110, 135} {
++		raw, _ := hex.DecodeString(w.generateUDHWapOverSMS8(0xF0, 0xF4, fill(n)))
++		if !bytes.HasPrefix(raw, []byte{0x04, 0x04, 0x02, 0xF4, 0xF0}) || len(raw) != 5+n {
++			t.Errorf("%d bytes: got % x...", n, raw[:6])
++		}
++		if len(raw) > 140 {
++			t.Errorf("%d bytes: message is %d bytes, over 140", n, len(raw))
++		}
++	}
++
++	// More: parts of 130, each with the 10-byte header, none over 140.
++	for _, c := range []struct{ n, parts int }{{136, 2}, {260, 2}, {261, 3}, {330, 3}, {1313, 11}} {
++		data := make([]byte, c.n)
++		for i := range data {
++			data[i] = byte(i)
++		}
++		lines := strings.Split(strings.TrimSpace(w.generateUDHWapOverSMS8(0xF0, 0xF4, data)), "\n")
++		if len(lines) != c.parts {
++			t.Errorf("%d bytes: %d parts, want %d", c.n, len(lines), c.parts)
++			continue
++		}
++		var joined []byte
++		var ref byte
++		for i, l := range lines {
++			raw, _ := hex.DecodeString(l)
++			if len(raw) > 140 {
++				t.Errorf("%d bytes: part %d is %d bytes", c.n, i+1, len(raw))
++			}
++			want := []byte{0x09, 0x04, 0x02, 0xF4, 0xF0, 0x00, 0x03}
++			if !bytes.HasPrefix(raw, want) || raw[8] != byte(c.parts) || raw[9] != byte(i+1) {
++				t.Errorf("%d bytes: part %d header % x", c.n, i+1, raw[:10])
++			}
++			if i == 0 {
++				ref = raw[7]
++			} else if raw[7] != ref {
++				t.Errorf("%d bytes: reference changes between parts", c.n)
++			}
++			joined = append(joined, raw[10:]...)
++		}
++		if !bytes.Equal(joined, data) {
++			t.Errorf("%d bytes: parts do not join back to the reply", c.n)
++		}
++	}
++}
++
++// The 16-bit path must be byte for byte what it was.
++func TestGenerate16Unchanged(t *testing.T) {
++	w := &WDPGateway{}
++	got := w.generateUDHWapOverSMS(9200, 49998, []byte{1, 2, 3})
++	if got != "060504c34e23f0010203" {
++		t.Errorf("single: %s", got)
++	}
++	lines := strings.Split(strings.TrimSpace(w.generateUDHWapOverSMS(9200, 49998, bytes.Repeat([]byte{7}, 111))), "\n")
++	if len(lines) != 2 || !strings.HasPrefix(lines[0], "0b0003010201"+"0504c34e23f0") {
++		t.Errorf("joined: %d parts, first %s", len(lines), lines[0][:24])
++	}
++}
++
++// A whole round trip with nothing real: a pretend wapbox on UDP 9200 and
++// a pretend Kannel that records what it is asked to send.
++func roundTrip(t *testing.T, udhHex string, replyLen int) (request []byte, from *net.UDPAddr, sent [][2][]byte) {
++	t.Helper()
++	box, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9200})
++	if err != nil {
++		t.Skipf("UDP 9200 is in use here: %v", err)
++	}
++	defer box.Close()
++	reply := make([]byte, replyLen)
++	for i := range reply {
++		reply[i] = byte(i * 7)
++	}
++	var mu sync.Mutex
++	done := make(chan struct{})
++	go func() {
++		buf := make([]byte, 2048)
++		box.SetReadDeadline(time.Now().Add(3 * time.Second))
++		n, addr, err := box.ReadFromUDP(buf)
++		if err == nil {
++			mu.Lock()
++			request, from = append([]byte(nil), buf[:n]...), addr
++			mu.Unlock()
++			box.WriteToUDP(reply, addr)
++		}
++		close(done)
++	}()
++
++	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
++		q := r.URL.Query()
++		mu.Lock()
++		sent = append(sent, [2][]byte{[]byte(q.Get("udh")), []byte(q.Get("text"))})
++		mu.Unlock()
++		rw.WriteHeader(202)
++	}))
++	defer srv.Close()
++
++	w := NewWDPGateway("127.0.0.1", kannel.NewSMSBox("u", "p", strings.TrimPrefix(srv.URL, "http://"), "100", "hat"))
++	udh, _ := hex.DecodeString(udhHex)
++	if err := w.HandleIncomingSMS("200", udh, []byte{0x01, 0x40, 0x01, 'x'}); err != nil {
++		t.Fatalf("HandleIncomingSMS: %v", err)
++	}
++	<-done
++	// The relay releases its lock when its 3-second wait for more ends.
++	udpMutex.Lock()
++	udpMutex.Unlock()
++	mu.Lock()
++	defer mu.Unlock()
++	var joined []byte
++	for _, m := range sent {
++		joined = append(joined, m[1]...)
++	}
++	if !bytes.Equal(joined, reply) {
++		t.Errorf("reply came back as %d bytes in %d messages, want %d bytes", len(joined), len(sent), replyLen)
++	}
++	return request, from, sent
++}
++
++func TestRoundTrip8(t *testing.T) {
++	req, from, sent := roundTrip(t, "040402f0f4", 330)
++	if !bytes.Equal(req, []byte{0x01, 0x40, 0x01, 'x'}) {
++		t.Errorf("wapbox was sent % x", req)
++	}
++	if from == nil || (from.Port != 9200 && from.Port != 0xC3F4) {
++		t.Errorf("wapbox was asked from %v", from)
++	}
++	if len(sent) != 3 {
++		t.Fatalf("%d messages, want 3", len(sent))
++	}
++	for i, m := range sent {
++		want := []byte{0x09, 0x04, 0x02, 0xF4, 0xF0, 0x00, 0x03}
++		if !bytes.HasPrefix(m[0], want) || m[0][8] != 3 || m[0][9] != byte(i+1) || len(m[0]) != 10 {
++			t.Errorf("message %d header % x", i+1, m[0])
++		}
++	}
++}
++
++func TestRoundTrip8Single(t *testing.T) {
++	_, _, sent := roundTrip(t, "040402f0f4", 135)
++	if len(sent) != 1 || !bytes.Equal(sent[0][0], []byte{0x04, 0x04, 0x02, 0xF4, 0xF0}) {
++		t.Errorf("got %d messages, first header % x", len(sent), sent[0][0])
++	}
++}
++
++func TestRoundTrip16(t *testing.T) {
++	_, _, sent := roundTrip(t, "06050423f0c34e", 100)
++	if len(sent) != 1 || !bytes.Equal(sent[0][0], []byte{0x06, 0x05, 0x04, 0xC3, 0x4E, 0x23, 0xF0}) {
++		t.Errorf("got %d messages, first header % x", len(sent), sent[0][0])
++	}
++}

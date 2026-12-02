@@ -51,6 +51,17 @@ calls are not possible with this HAT.
 
 `vendor/` and the built `deploy/wap-over-sms` are not tracked.
 
+**The 8-bit header (2 December 2026).** `patches/wap-over-sms-8bit.patch`
+makes the relay also accept a request carrying the 8-bit port element
+(04), with 240 to 243 standing for the gateway's ports 9200 to 9203, and
+answer it with the same element in parts of 130 bytes (135 in a single
+text). Requests with the 16-bit element are answered as before. The
+build script applies the patch and runs the relay's tests. The patch is
+GPL-3.0, like the program it changes. Tried on the Pi: a request handed
+to the relay brought a 191-byte reply from the gateway, sent as two
+texts with the 8-bit header from the Pi's SIM to itself; the network
+accepted them and they arrived. No phone can send such a request yet.
+
 ## Limits set by the phone
 
 - WML 1.1 only; one fetch at most about 1,400 bytes once compiled.
@@ -69,4 +80,5 @@ calls are not possible with this HAT.
 
 ## Licence
 
-MIT. See `LICENSE`. wap-over-sms and Kannel carry their own licences.
+MIT. See `LICENSE`. wap-over-sms and Kannel carry their own licences;
+`patches/` is GPL-3.0, as a change to wap-over-sms.
